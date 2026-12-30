@@ -86,6 +86,59 @@ impl From<anyhow::Error> for SandboxCaptureError {
 }
 
 pub type SandboxCaptureResult<T> = std::result::Result<T, SandboxCaptureError>;
+
+/// How much a sandbox's writable rootfs upper holds, for checkpoint decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootfsUpperUsage {
+    /// Bytes the upper's data and index files allocate on disk.
+    pub allocated_bytes: u64,
+    /// Runtime-owned lowers that can still be added before the next pause or
+    /// capture has to compact them.
+    pub runtime_lower_headroom: usize,
+}
+
+/// A sealed rootfs checkpoint layer, ready to upload. The layer itself stays
+/// a lower of the live runtime; `upload_path` is a private link to it that
+/// outlives the sandbox and is removed when this value drops.
+#[derive(Debug)]
+pub struct RootfsCheckpoint {
+    upload_path: PathBuf,
+    descriptor: Option<(String, u64)>,
+}
+
+impl RootfsCheckpoint {
+    pub fn new(upload_path: PathBuf, descriptor: Option<(String, u64)>) -> Self {
+        Self {
+            upload_path,
+            descriptor,
+        }
+    }
+
+    pub fn upload_path(&self) -> &Path {
+        &self.upload_path
+    }
+
+    /// The layer's digest and size, when the seal described it.
+    pub fn descriptor(&self) -> Option<(&str, u64)> {
+        self.descriptor
+            .as_ref()
+            .map(|(digest, size)| (digest.as_str(), *size))
+    }
+}
+
+impl Drop for RootfsCheckpoint {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.upload_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %self.upload_path.display(),
+                    %error,
+                    "failed to remove rootfs checkpoint upload link"
+                );
+            }
+        }
+    }
+}
 pub type SandboxForkResult = anyhow::Result<Box<dyn SandboxBackend>>;
 
 #[derive(Clone, Debug)]
@@ -312,6 +365,22 @@ pub trait SandboxBackend: Send + 'static {
     /// patch-params hook is invoked by the caller (orchestrator layer), not
     /// by the backend. Cannot fail.
     fn update_custom_extension_params(&mut self, params: Option<CustomExtensionParams>);
+
+    /// The writable rootfs upper's current usage, or `None` when this
+    /// sandbox's rootfs cannot be checkpointed.
+    fn rootfs_upper_usage(&self) -> Option<Result<RootfsUpperUsage>> {
+        None
+    }
+
+    /// Seal the writable rootfs upper into a new lower while the guest keeps
+    /// running; `Ok(None)` when this sandbox's rootfs cannot be checkpointed.
+    ///
+    /// [`SandboxCaptureError::Recoverable`] leaves the runtime unchanged.
+    /// [`SandboxCaptureError::Terminal`] means the live runtime may have been
+    /// changed, so callers must tear the sandbox down.
+    async fn checkpoint_rootfs(&mut self) -> SandboxCaptureResult<Option<RootfsCheckpoint>> {
+        Ok(None)
+    }
 }
 
 /// Factory interface for creating and restoring sandbox backend instances.

@@ -130,6 +130,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub memory_snapshot: MemorySnapshotConfig,
     #[config(nested)]
+    pub checkpoint: CheckpointConfig,
+    #[config(nested)]
     pub pool: PoolTomlConfig,
     #[config(nested)]
     pub p2p: P2pConfig,
@@ -542,6 +544,32 @@ pub struct MemorySnapshotConfig {
     pub track_dirty_pages: bool,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
+}
+
+/// Periodic rootfs checkpoints: seal a running sandbox's writable rootfs
+/// upper into a new local lower and upload it to the snapshot repository.
+#[derive(Debug, Config, Clone)]
+pub struct CheckpointConfig {
+    #[config(default = false)]
+    pub enabled: bool,
+    /// How often running sandboxes are checked.
+    #[config(default = 15u64)]
+    pub scan_interval_secs: u64,
+    /// Checkpoint as soon as the upper allocates this much.
+    #[config(default = 4096u64)]
+    pub size_threshold_mb: u64,
+    /// Checkpoint an upper that has been growing for this long...
+    #[config(default = 1800u64)]
+    pub max_age_secs: u64,
+    /// ...once it allocates at least this much.
+    #[config(default = 256u64)]
+    pub min_size_mb: u64,
+    /// Skip sandboxes that expire within this many seconds.
+    #[config(default = 300u64)]
+    pub skip_if_ttl_remaining_secs: u64,
+    /// Uploads in flight per node; each buffers about 1 GiB.
+    #[config(default = 2usize)]
+    pub max_concurrent_uploads: usize,
 }
 
 /// Resources for managed Dockerfile build workers.
@@ -1046,6 +1074,31 @@ impl AppConfig {
         self.validate_disk_rate_limit()?;
         self.validate_volume_limits()?;
         self.validate_template_builder()?;
+        self.validate_checkpoint()?;
+        Ok(())
+    }
+
+    fn validate_checkpoint(&self) -> Result<()> {
+        let checkpoint = &self.checkpoint;
+        if !checkpoint.enabled {
+            return Ok(());
+        }
+        for (name, value) in [
+            ("scan_interval_secs", checkpoint.scan_interval_secs),
+            ("size_threshold_mb", checkpoint.size_threshold_mb),
+            ("max_age_secs", checkpoint.max_age_secs),
+            (
+                "max_concurrent_uploads",
+                checkpoint.max_concurrent_uploads as u64,
+            ),
+        ] {
+            if value == 0 {
+                bail!("checkpoint.{name} must be greater than 0");
+            }
+        }
+        if checkpoint.min_size_mb > checkpoint.size_threshold_mb {
+            bail!("checkpoint.min_size_mb must not exceed checkpoint.size_threshold_mb");
+        }
         Ok(())
     }
 

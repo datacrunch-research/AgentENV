@@ -669,6 +669,29 @@ and are then re-fetched on demand.
 | `concurrency` | integer | `4` | Maximum number of in-flight block remote reads within a single remote layer. `1` keeps the historical serial behavior. Must be greater than zero. |
 | `max_inflight_blocks` | integer | `16` | Cap on concurrently downloading chunks enforced by each file-cache backend's download scheduler, shared by every concurrent layer download on that backend; bounds total scratch memory to `max_inflight_blocks` × the download chunk size (`block_size`). The value is fixed when the backend is created from the global config; a per-image `download` override never resizes the scheduler-owned cap (the first mismatch per scheduler is logged as `max_inflight_blocks_override_ignored`). Must be greater than zero. |
 
+## `[checkpoint]`
+
+Experimental periodic rootfs checkpoints, disabled by default. A per-node loop
+seals a running sandbox's writable OverlayBD rootfs upper into a new local
+lower without pausing the VM, uploads the sealed layer to the snapshot
+repository under `[snapshot.publish_compression]`, and records it in
+`checkpoints/sandboxes/{sandbox_id}.json`. The sealed layer stays on local
+disk; a later capture finds the uploaded copy by digest. Guest disk I/O stalls
+for the duration of each seal (`agentenv_rootfs_checkpoint_seal_duration_seconds`).
+A seal whose outcome is unknown deletes the sandbox, as a failed capture does.
+Repositories have no layer garbage collection yet, so every checkpoint adds a
+stored layer.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Runs the checkpoint loop. |
+| `scan_interval_secs` | integer | `15` | Seconds between scans of running sandboxes. |
+| `size_threshold_mb` | integer | `4096` | Checkpoint once the upper allocates this many MiB. |
+| `max_age_secs` | integer | `1800` | Checkpoint an upper that has been growing for this long, once it allocates `min_size_mb`. |
+| `min_size_mb` | integer | `256` | Smallest upper an age-triggered checkpoint seals. Must not exceed `size_threshold_mb`. |
+| `skip_if_ttl_remaining_secs` | integer | `300` | Leave sandboxes that expire within this many seconds alone. |
+| `max_concurrent_uploads` | integer | `2` | Uploads in flight per node; each buffers about 1 GiB. A sandbox is sealed only when a slot is free. |
+
 ## `[template_build]`
 
 Managed Dockerfile builder resources. The first Dockerfile

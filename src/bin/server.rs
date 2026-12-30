@@ -131,6 +131,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&volume_manager),
     )
     .await?;
+    orchestrator
+        .start_checkpoint_task(snapshot_manager.repository(), identity.id.clone())
+        .await;
     let observability_config = &config.observability;
     let observability = if observability_config.enabled {
         Some(Arc::new(

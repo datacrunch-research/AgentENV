@@ -1,5 +1,5 @@
 use super::{LayerRole, RepositoryError, RepositoryResult};
-use crate::types::{ImageName, ImageTag, SnapshotAlias, SnapshotId};
+use crate::types::{ImageName, ImageTag, SandboxId, SnapshotAlias, SnapshotId};
 
 /// A small shared document that every backend stores at the same path relative
 /// to its repository root. This is the only place that names those paths;
@@ -26,6 +26,8 @@ pub enum DocumentKey {
     ImageTag(ImageTag),
     /// The record of one imageOnly build.
     ImageBuild(SnapshotId),
+    /// The rootfs checkpoint layers one sandbox has uploaded.
+    SandboxCheckpoints(SandboxId),
 }
 
 /// A validated `sha256:<hex>` image digest. Only [`DocumentKey::image`]
@@ -54,6 +56,7 @@ impl DocumentKey {
             Self::Image(digest) => format!("{IMAGES_PREFIX}{}.json", digest.0),
             Self::ImageTag(tag) => format!("{}{}.json", image_tags_prefix(tag.name()), tag.tag()),
             Self::ImageBuild(id) => format!("{IMAGE_BUILDS_PREFIX}{id}.json"),
+            Self::SandboxCheckpoints(id) => format!("{SANDBOX_CHECKPOINTS_PREFIX}{id}.json"),
         }
     }
 
@@ -80,6 +83,7 @@ impl DocumentKey {
             Self::Image(digest) => format!("{IMAGES_PREFIX}{}.lock", digest.0),
             Self::ImageTag(tag) => format!("{}{}.lock", image_tags_prefix(tag.name()), tag.tag()),
             Self::ImageBuild(id) => format!("{IMAGE_BUILDS_PREFIX}{id}.lock"),
+            Self::SandboxCheckpoints(id) => format!("{SANDBOX_CHECKPOINTS_PREFIX}{id}.lock"),
             Self::BuildLog(_) => format!("{}.lock", self.path()),
         }
     }
@@ -104,12 +108,14 @@ const IMAGES_PREFIX: &str = "images/descriptions/";
 const IMAGE_TAGS_PREFIX: &str = "images/tags/";
 const IMAGE_BUILDS_PREFIX: &str = "images/builds/";
 const SNAPSHOT_RECORDS_PREFIX: &str = "catalog/records/";
+const SANDBOX_CHECKPOINTS_PREFIX: &str = "checkpoints/sandboxes/";
 
 /// Documents that are listed together, in ID order.
 #[derive(Clone, Copy, Debug)]
 pub enum DocumentCollection {
     VolumeRecords,
     SnapshotRecords,
+    SandboxCheckpoints,
 }
 
 impl DocumentCollection {
@@ -118,6 +124,7 @@ impl DocumentCollection {
         match self {
             Self::VolumeRecords => VOLUME_RECORDS_PREFIX,
             Self::SnapshotRecords => SNAPSHOT_RECORDS_PREFIX,
+            Self::SandboxCheckpoints => SANDBOX_CHECKPOINTS_PREFIX,
         }
     }
 
@@ -127,13 +134,18 @@ impl DocumentCollection {
         match self {
             Self::VolumeRecords => Some(DocumentKey::VolumeRecord(id.to_owned())),
             Self::SnapshotRecords => SnapshotId::parse(id).ok().map(DocumentKey::SnapshotRecord),
+            Self::SandboxCheckpoints => SandboxId::parse_str(id)
+                .ok()
+                .map(DocumentKey::SandboxCheckpoints),
         }
     }
 
     /// Extracts the ID from a file name under [`Self::prefix`].
     pub(crate) fn id_from_file_name(self, file_name: &str) -> Option<&str> {
         match self {
-            Self::VolumeRecords | Self::SnapshotRecords => file_name.strip_suffix(".json"),
+            Self::VolumeRecords | Self::SnapshotRecords | Self::SandboxCheckpoints => {
+                file_name.strip_suffix(".json")
+            }
         }
     }
 }
@@ -286,6 +298,26 @@ mod tests {
         assert_eq!(
             build.posix_lock_path(),
             format!("images/builds/{build_id}.lock")
+        );
+
+        let sandbox_id = SandboxId::new();
+        let checkpoints = DocumentKey::SandboxCheckpoints(sandbox_id);
+        assert_eq!(
+            checkpoints.path(),
+            format!("checkpoints/sandboxes/{sandbox_id}.json")
+        );
+        assert_eq!(checkpoints.posix_path(), checkpoints.path());
+        assert_eq!(
+            checkpoints.posix_lock_path(),
+            format!("checkpoints/sandboxes/{sandbox_id}.lock")
+        );
+        let collection = DocumentCollection::SandboxCheckpoints;
+        assert!(checkpoints.path().starts_with(collection.prefix()));
+        assert!(collection.key(&sandbox_id.to_string()).is_some());
+        assert!(collection.key("not-an-id").is_none());
+        assert_eq!(
+            collection.id_from_file_name(&format!("{sandbox_id}.json")),
+            Some(sandbox_id.to_string().as_str())
         );
     }
 

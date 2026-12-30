@@ -38,6 +38,8 @@ use super::types::{
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
+#[path = "checkpoint.rs"]
+mod checkpoint;
 #[path = "sandbox_metrics.rs"]
 mod sandbox_metrics;
 use crate::logging::LogLevel;
