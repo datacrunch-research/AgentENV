@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::repository::{
-    DocumentChange, DocumentCollection, DocumentKey, Repository, RepositoryError, RepositoryResult,
+    DocumentChange, DocumentKey, Repository, RepositoryError, RepositoryResult,
 };
 use crate::types::SandboxId;
 
@@ -90,27 +90,6 @@ where
         .await
 }
 
-/// The sandboxes whose records name `node_id` as their owner.
-pub(crate) async fn node_checkpoint_owners<R>(
-    repository: &R,
-    node_id: &str,
-) -> RepositoryResult<Vec<SandboxId>>
-where
-    R: Repository + ?Sized,
-{
-    let documents = repository
-        .read_documents(DocumentCollection::SandboxCheckpoints)
-        .await?;
-    let mut owners = Vec::new();
-    for (_, bytes) in documents {
-        let record = decode(&bytes)?;
-        if record.node_id == node_id {
-            owners.push(record.sandbox_id);
-        }
-    }
-    Ok(owners)
-}
-
 fn decode(bytes: &[u8]) -> RepositoryResult<SandboxCheckpointRecord> {
     serde_json::from_slice(bytes)
         .map_err(|error| RepositoryError::backend("parse sandbox checkpoint record", error))
@@ -188,24 +167,5 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn owners_are_filtered_by_node() {
-        let tempdir = TempDir::new().unwrap();
-        let repository = PosixFsRepository::new(tempdir.path().to_path_buf());
-        let mine = SandboxId::new();
-        let theirs = SandboxId::new();
-        record_checkpoint_layer(&repository, mine, "node-a", layer("a"))
-            .await
-            .unwrap();
-        record_checkpoint_layer(&repository, theirs, "node-b", layer("b"))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            node_checkpoint_owners(&repository, "node-a").await.unwrap(),
-            vec![mine]
-        );
     }
 }

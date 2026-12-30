@@ -11,6 +11,11 @@
 //! most `max_concurrent_uploads` at a time, and a sandbox is sealed only when
 //! an upload slot is free, so sealed-but-unuploaded layers cannot pile up.
 //! The sealed layer stays on local disk as a lower of the live runtime.
+//!
+//! A local ledger lists the sandboxes this node may have written a record
+//! for. A sandbox enters it before its first record write and leaves it once
+//! the record is deleted, so a restart (which may change the node id) still
+//! deletes the records of sandboxes that went away while the node was down.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,10 +27,11 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::cfg::{CheckpointConfig, ConfigManager};
+use crate::local_store::{LocalKvStore, LocalStoreDurability};
 use crate::repository::{Repository, RepositoryError};
 use crate::sandbox::{RootfsCheckpoint, RootfsUpperUsage, SandboxBackendFactory};
 use crate::snapshot::checkpoints::{
-    delete_sandbox_checkpoints, node_checkpoint_owners, record_checkpoint_layer, CheckpointLayer,
+    delete_sandbox_checkpoints, record_checkpoint_layer, CheckpointLayer,
 };
 use crate::snapshot::store::store_checkpoint_layer;
 use crate::snapshot::ManagedLayer;
@@ -42,11 +48,14 @@ const RETRY_MAX: Duration = Duration::from_secs(600);
 /// One runtime-owned lower slot for this checkpoint and one for the next
 /// pause or capture, so that capture does not have to compact.
 const MIN_LOWER_HEADROOM: usize = 2;
+/// Under `$AENV_HOME`, which outlives the process and the node id.
+const LEDGER_DIR: &str = "checkpoint-records";
 
 pub(super) struct CheckpointScheduler {
     config: CheckpointConfig,
     repository: Arc<dyn Repository>,
     node_id: String,
+    ledger: LocalKvStore,
     uploads: Arc<Semaphore>,
     entries: HashMap<SandboxId, CheckpointEntry>,
 }
@@ -56,12 +65,14 @@ impl CheckpointScheduler {
         config: CheckpointConfig,
         repository: Arc<dyn Repository>,
         node_id: String,
+        ledger: LocalKvStore,
     ) -> Self {
         let uploads = Arc::new(Semaphore::new(config.max_concurrent_uploads));
         Self {
             config,
             repository,
             node_id,
+            ledger,
             uploads,
             entries: HashMap::new(),
         }
@@ -70,7 +81,8 @@ impl CheckpointScheduler {
 
 #[derive(Default)]
 struct CheckpointEntry {
-    /// This sandbox has a checkpoint document to delete with it.
+    /// This sandbox may have a checkpoint document and a ledger entry to
+    /// delete with it: set before its first upload starts.
     has_record: bool,
     /// The backend cannot checkpoint this sandbox's rootfs.
     unsupported: bool,
@@ -167,10 +179,21 @@ where
         repository: Arc<dyn Repository>,
         node_id: String,
     ) {
-        let config = ConfigManager::global_config().checkpoint.clone();
+        let global = ConfigManager::global_config();
+        let config = global.checkpoint.clone();
         if !config.enabled {
             return;
         }
+        let ledger_path = global.home_path.join(LEDGER_DIR);
+        let ledger = match LocalKvStore::open(ledger_path.clone(), LocalStoreDurability::Sync).await
+        {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                // Without the ledger, deleted sandboxes could leave records behind.
+                warn!(path = %ledger_path.display(), error = %format_args!("{error:#}"), "rootfs checkpoints disabled: failed to open checkpoint record ledger");
+                return;
+            }
+        };
         let interval = Duration::from_secs(config.scan_interval_secs);
         info!(
             ?interval,
@@ -179,7 +202,7 @@ where
             max_concurrent_uploads = config.max_concurrent_uploads,
             "rootfs checkpoint task started"
         );
-        let mut scheduler = CheckpointScheduler::new(config, repository, node_id);
+        let mut scheduler = CheckpointScheduler::new(config, repository, node_id, ledger);
         self.reconcile_checkpoint_records(&mut scheduler).await;
 
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -207,28 +230,31 @@ where
         });
     }
 
-    /// Deletes this node's checkpoint documents whose sandbox no longer
-    /// exists, and tracks the rest so they are deleted with their sandbox.
+    /// Deletes the records of ledger sandboxes that no longer exist, and
+    /// tracks the rest so their records are deleted with them.
     pub(super) async fn reconcile_checkpoint_records(&self, scheduler: &mut CheckpointScheduler) {
-        let owners = match node_checkpoint_owners(&*scheduler.repository, &scheduler.node_id).await
-        {
-            Ok(owners) => owners,
+        let keys = match scheduler.ledger.entries().await {
+            Ok(entries) => entries.into_iter().map(|(key, _)| key),
             Err(error) => {
-                warn!(%error, "failed to list rootfs checkpoint records at startup");
+                warn!(error = %format_args!("{error:#}"), "failed to read checkpoint record ledger at startup");
                 return;
             }
         };
-        for sandbox_id in owners {
+        for key in keys {
+            let Some(sandbox_id) = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|key| SandboxId::parse_str(key).ok())
+            else {
+                warn!(key = %String::from_utf8_lossy(&key), "dropping malformed checkpoint record ledger key");
+                let _ = scheduler.ledger.delete(key).await;
+                continue;
+            };
             match self.store.get(&sandbox_id).await {
                 Ok(Some(_)) => {
                     scheduler.entries.entry(sandbox_id).or_default().has_record = true;
                 }
                 Ok(None) => {
-                    if let Err(error) =
-                        delete_sandbox_checkpoints(&*scheduler.repository, sandbox_id).await
-                    {
-                        warn!(%sandbox_id, %error, "failed to delete orphaned rootfs checkpoint record");
-                    }
+                    forget_record(&*scheduler.repository, &scheduler.ledger, sandbox_id).await;
                 }
                 Err(error) => {
                     warn!(%sandbox_id, %error, "failed to look up sandbox for rootfs checkpoint record");
@@ -243,6 +269,7 @@ where
             config,
             repository,
             node_id,
+            ledger,
             uploads,
             entries,
         } = scheduler;
@@ -309,14 +336,11 @@ where
             let has_record = entries
                 .get(&sandbox_id)
                 .is_some_and(|entry| entry.has_record);
-            if has_record {
-                if let Err(error) = delete_sandbox_checkpoints(&**repository, sandbox_id).await {
-                    warn!(%sandbox_id, %error, "failed to delete rootfs checkpoint record; will retry");
-                    if let Some(entry) = entries.get_mut(&sandbox_id) {
-                        entry.pending = None;
-                    }
-                    continue;
+            if has_record && !forget_record(&**repository, ledger, sandbox_id).await {
+                if let Some(entry) = entries.get_mut(&sandbox_id) {
+                    entry.pending = None;
                 }
+                continue;
             }
             entries.remove(&sandbox_id);
         }
@@ -335,6 +359,7 @@ where
             let pending = entry.pending.take().expect("checked pending");
             entry.upload = Some(spawn_upload(
                 Arc::clone(repository),
+                ledger.clone(),
                 node_id.clone(),
                 *sandbox_id,
                 pending,
@@ -442,8 +467,10 @@ where
                             .map_or(0, |elapsed| elapsed.as_secs()),
                         stored: None,
                     };
+                    entry.has_record = true;
                     entry.upload = Some(spawn_upload(
                         Arc::clone(repository),
+                        ledger.clone(),
                         node_id.clone(),
                         sandbox_id,
                         pending,
@@ -480,8 +507,31 @@ where
     }
 }
 
+/// Deletes the sandbox's record, then its ledger entry. Returns false when
+/// the record is still there, to retry on a later scan.
+async fn forget_record(
+    repository: &dyn Repository,
+    ledger: &LocalKvStore,
+    sandbox_id: SandboxId,
+) -> bool {
+    if let Err(error) = delete_sandbox_checkpoints(repository, sandbox_id).await {
+        warn!(%sandbox_id, %error, "failed to delete rootfs checkpoint record; will retry");
+        return false;
+    }
+    // A leftover entry only repeats this (idempotent) delete at the next startup.
+    if let Err(error) = ledger.delete(ledger_key(sandbox_id)).await {
+        warn!(%sandbox_id, error = %format_args!("{error:#}"), "failed to remove checkpoint record ledger entry");
+    }
+    true
+}
+
+fn ledger_key(sandbox_id: SandboxId) -> Vec<u8> {
+    sandbox_id.to_string().into_bytes()
+}
+
 fn spawn_upload(
     repository: Arc<dyn Repository>,
+    ledger: LocalKvStore,
     node_id: String,
     sandbox_id: SandboxId,
     mut pending: PendingUpload,
@@ -490,7 +540,8 @@ fn spawn_upload(
     tokio::spawn(async move {
         let _permit = permit;
         let started = Instant::now();
-        let outcome = upload_checkpoint(&*repository, &node_id, sandbox_id, &mut pending).await;
+        let outcome =
+            upload_checkpoint(&*repository, &ledger, &node_id, sandbox_id, &mut pending).await;
         metrics::histogram!("agentenv_rootfs_checkpoint_upload_duration_seconds")
             .record(started.elapsed().as_secs_f64());
         if outcome.is_ok() {
@@ -507,6 +558,7 @@ fn spawn_upload(
 
 async fn upload_checkpoint(
     repository: &dyn Repository,
+    ledger: &LocalKvStore,
     node_id: &str,
     sandbox_id: SandboxId,
     pending: &mut PendingUpload,
@@ -530,6 +582,14 @@ async fn upload_checkpoint(
             layer
         }
     };
+    // Before the record exists, so no crash can leave a record unlisted.
+    ledger
+        .put(ledger_key(sandbox_id), Vec::new())
+        .await
+        .map_err(|error| UploadFailure {
+            stage: "record_failed",
+            error: RepositoryError::backend("list sandbox in checkpoint record ledger", error),
+        })?;
     let descriptor = pending.checkpoint.descriptor();
     record_checkpoint_layer(
         repository,

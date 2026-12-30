@@ -5992,6 +5992,7 @@ mod rootfs_checkpoints {
     use super::super::checkpoint::CheckpointScheduler;
     use super::*;
     use crate::cfg::CheckpointConfig;
+    use crate::local_store::{LocalKvStore, LocalStoreDurability};
     use crate::repository::backends::PosixFsRepository;
     use crate::repository::{DocumentKey, Repository};
     use crate::sandbox::RootfsUpperUsage;
@@ -6003,6 +6004,7 @@ mod rootfs_checkpoints {
         behavior: Arc<MockBehavior>,
         repository: Arc<dyn Repository>,
         scheduler: CheckpointScheduler,
+        ledger_dir: TempDir,
         _repository_dir: TempDir,
         _layer_dir: TempDir,
     }
@@ -6012,6 +6014,49 @@ mod rootfs_checkpoints {
             allocated_bytes: mb * MIB,
             runtime_lower_headroom: 10,
         }
+    }
+
+    fn scheduler(
+        repository: &Arc<dyn Repository>,
+        node_id: &str,
+        ledger: LocalKvStore,
+    ) -> CheckpointScheduler {
+        let config = CheckpointConfig {
+            enabled: true,
+            scan_interval_secs: 1,
+            size_threshold_mb: 1024,
+            max_age_secs: 3600,
+            min_size_mb: 64,
+            skip_if_ttl_remaining_secs: 300,
+            max_concurrent_uploads: 2,
+        };
+        CheckpointScheduler::new(config, Arc::clone(repository), node_id.to_owned(), ledger)
+    }
+
+    /// Opens the ledger, waiting for finished upload tasks to release it.
+    async fn open_ledger(dir: &std::path::Path) -> LocalKvStore {
+        for _ in 0..100 {
+            if let Ok(ledger) =
+                LocalKvStore::open(dir.join("ledger"), LocalStoreDurability::Wal).await
+            {
+                return ledger;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("checkpoint record ledger never became free");
+    }
+
+    /// Replaces the scheduler as a server restart would, under a new node id.
+    async fn restart(fixture: &mut Fixture, node_id: &str) {
+        let scratch = TempDir::new().unwrap();
+        let stand_in = scheduler(
+            &fixture.repository,
+            node_id,
+            open_ledger(scratch.path()).await,
+        );
+        drop(std::mem::replace(&mut fixture.scheduler, stand_in));
+        let ledger = open_ledger(fixture.ledger_dir.path()).await;
+        fixture.scheduler = scheduler(&fixture.repository, node_id, ledger);
     }
 
     async fn fixture(node_id: &str) -> Fixture {
@@ -6026,22 +6071,14 @@ mod rootfs_checkpoints {
         let repository_dir = TempDir::new().unwrap();
         let repository: Arc<dyn Repository> =
             Arc::new(PosixFsRepository::new(repository_dir.path().to_path_buf()));
-        let config = CheckpointConfig {
-            enabled: true,
-            scan_interval_secs: 1,
-            size_threshold_mb: 1024,
-            max_age_secs: 3600,
-            min_size_mb: 64,
-            skip_if_ttl_remaining_secs: 300,
-            max_concurrent_uploads: 2,
-        };
-        let scheduler =
-            CheckpointScheduler::new(config, Arc::clone(&repository), node_id.to_owned());
+        let ledger_dir = TempDir::new().unwrap();
+        let scheduler = scheduler(&repository, node_id, open_ledger(ledger_dir.path()).await);
         Fixture {
             orchestrator,
             behavior,
             repository,
             scheduler,
+            ledger_dir,
             _repository_dir: repository_dir,
             _layer_dir: layer_dir,
         }
@@ -6220,46 +6257,56 @@ mod rootfs_checkpoints {
     }
 
     #[tokio::test]
-    async fn startup_reconcile_deletes_only_this_nodes_orphaned_records() {
-        let mut fixture = fixture("node-a").await;
+    async fn restart_under_a_new_node_id_deletes_records_of_sandboxes_gone_meanwhile() {
+        let mut fixture = fixture("pod-a").await;
+        let deleted = create(&fixture).await;
         let live = create(&fixture).await;
-        let orphan = SandboxId::new();
-        let other_node = SandboxId::new();
-        for (sandbox_id, node_id) in [(live, "node-a"), (orphan, "node-a"), (other_node, "node-b")]
-        {
-            crate::snapshot::checkpoints::record_checkpoint_layer(
-                &*fixture.repository,
-                sandbox_id,
-                node_id,
-                crate::snapshot::checkpoints::CheckpointLayer {
-                    checkpoint_id: "c1".to_owned(),
-                    digest: "sha256:00".to_owned(),
-                    size: 1,
-                    raw_digest: None,
-                    raw_size: None,
-                    created_at_unix: 0,
-                },
-            )
-            .await
-            .unwrap();
+        for sandbox_id in [deleted, live] {
+            fixture.behavior.set_rootfs_upper_usage(usage(2048));
+            scan_until(&mut fixture, sandbox_id, |record| record.is_some()).await;
+            fixture.behavior.set_rootfs_upper_usage(usage(0));
         }
+        // Another node's record, which this node must never touch.
+        let other_node = SandboxId::new();
+        crate::snapshot::checkpoints::record_checkpoint_layer(
+            &*fixture.repository,
+            other_node,
+            "pod-a",
+            crate::snapshot::checkpoints::CheckpointLayer {
+                checkpoint_id: "c1".to_owned(),
+                digest: "sha256:00".to_owned(),
+                size: 1,
+                raw_digest: None,
+                raw_size: None,
+                created_at_unix: 0,
+            },
+        )
+        .await
+        .unwrap();
 
+        // Deleted with no scan before the restart, as just before a pod exits.
+        fixture
+            .orchestrator
+            .delete_sandbox(deleted)
+            .await
+            .expect("delete sandbox");
+        restart(&mut fixture, "pod-b").await;
         fixture
             .orchestrator
             .reconcile_checkpoint_records(&mut fixture.scheduler)
             .await;
 
+        assert!(record(&fixture, deleted).await.is_none());
         assert!(record(&fixture, live).await.is_some());
-        assert!(record(&fixture, orphan).await.is_none());
         assert!(record(&fixture, other_node).await.is_some());
 
-        // The live sandbox's record goes with it.
-        fixture.behavior.set_rootfs_upper_usage(usage(0));
+        // The surviving sandbox's record still goes with it.
         fixture
             .orchestrator
             .delete_sandbox(live)
             .await
             .expect("delete sandbox");
         scan_until(&mut fixture, live, |record| record.is_none()).await;
+        assert!(record(&fixture, other_node).await.is_some());
     }
 }
