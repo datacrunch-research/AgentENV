@@ -187,6 +187,8 @@ fn checkpoint_upload_dir() -> Result<PathBuf> {
 }
 
 const VOLUME_DRIVE_PLACEHOLDER_SIZE: u64 = 4096;
+/// Bounds the best-effort guest flush before a pause without writable volumes.
+const GUEST_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn volume_drive_slot_id(index: usize) -> String {
     format!("{VOLUME_DRIVE_SLOT_PREFIX}{index}")
@@ -1114,6 +1116,8 @@ impl FirecrackerSandbox {
                 .clone()
                 .context("cannot flush writable volumes because envd is not running")?;
             guest_volumes::sync_writable_volume_filesystems(envd).await?;
+        } else {
+            self.flush_guest_filesystems().await;
         }
         self.fc_instance.pause().await?;
 
@@ -2555,6 +2559,34 @@ impl FirecrackerSandbox {
         }
 
         Ok(snapped)
+    }
+
+    /// Flushes the guest's dirty page cache before a pause. Pages still dirty
+    /// at capture are saved in the memory snapshot, and every sandbox later
+    /// launched or forked from it writes them again into its own upper.
+    /// Best-effort: a missing envd or a failed or slow sync only costs that
+    /// duplication, so the pause goes ahead.
+    async fn flush_guest_filesystems(&self) {
+        let Some(envd) = self.envd_instance.clone() else {
+            return;
+        };
+        match tokio::time::timeout(
+            GUEST_FLUSH_TIMEOUT,
+            guest_volumes::sync_guest_filesystems(envd),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!(error = %format_args!("{error:#}"), "failed to flush guest filesystems before pause");
+            }
+            Err(_) => {
+                warn!(
+                    timeout_secs = GUEST_FLUSH_TIMEOUT.as_secs(),
+                    "flushing guest filesystems before pause timed out"
+                );
+            }
+        }
     }
 
     fn has_writable_persistent_volumes(&self) -> bool {

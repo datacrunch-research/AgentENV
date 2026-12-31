@@ -81,6 +81,14 @@ async fn run_guest_command(
 }
 
 pub(super) async fn sync_writable_volume_filesystems(envd: EnvdInstance) -> Result<()> {
+    sync_guest_filesystems(envd)
+        .await
+        .context("failed to flush writable volume filesystems before pause")
+}
+
+/// Runs `sync` in the guest, which flushes every guest filesystem, the rootfs
+/// included.
+pub(super) async fn sync_guest_filesystems(envd: EnvdInstance) -> Result<()> {
     let output = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(run_guest_command(
             envd,
@@ -89,10 +97,10 @@ pub(super) async fn sync_writable_volume_filesystems(envd: EnvdInstance) -> Resu
         ))
     })
     .await
-    .context("volume filesystem flush task failed")??;
+    .context("guest filesystem flush task failed")??;
     anyhow::ensure!(
         output.exit_code == 0,
-        "failed to flush writable volume filesystems before pause (exit code {}): {}",
+        "guest sync exited with code {}: {}",
         output.exit_code,
         output.stderr.trim()
     );
