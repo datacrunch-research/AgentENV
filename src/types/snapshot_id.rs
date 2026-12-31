@@ -35,11 +35,19 @@ impl Display for SnapshotId {
     }
 }
 
+impl std::str::FromStr for SnapshotId {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for SnapshotId {
     type Error = anyhow::Error;
 
     fn try_from(value: &str) -> Result<Self> {
-        Self::parse(value)
+        value.parse()
     }
 }
 
