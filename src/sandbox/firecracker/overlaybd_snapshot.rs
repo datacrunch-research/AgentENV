@@ -45,21 +45,21 @@ const DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY: usize = 32;
 
 enum LiveOverlaybdSnapshotState {
     ReadOnly,
-    Restacked(PathBuf),
+    Restacked(PathBuf, Option<overlaybd::LayerDescriptor>),
 }
 
 impl LiveOverlaybdSnapshotState {
     fn snapshot_layer_path(&self) -> Option<&Path> {
         match self {
             Self::ReadOnly => None,
-            Self::Restacked(path) => Some(path.as_path()),
+            Self::Restacked(path, _) => Some(path.as_path()),
         }
     }
 
     fn finish_staging(self, staged_snapshot: Result<PathBuf>) -> Result<PathBuf> {
         match self {
             Self::ReadOnly => staged_snapshot,
-            Self::Restacked(_) => staged_snapshot.map_err(into_terminal_snapshot_failure),
+            Self::Restacked(..) => staged_snapshot.map_err(into_terminal_snapshot_failure),
         }
     }
 }
@@ -429,9 +429,7 @@ async fn rewrite_lowers_with_runtime_roots(
     // layer is never pointlessly rewritten into itself. This keeps the total
     // stack well below overlaybd's 255-layer hard limit without compacting on
     // every pause when the prefix is already large.
-    let max_runtime_owned_layers = DEFAULT_MAX_OVERLAYBD_SNAPSHOT_LAYERS
-        .saturating_sub(lowers.len() / 4)
-        .max(1);
+    let max_runtime_owned_layers = max_runtime_owned_layers(lowers.len());
     let compactable_count = runtime_owned_lowers.len() + usize::from(appended_layer.is_some());
     if compactable_count > max_runtime_owned_layers {
         let mut runtime_suffix = runtime_owned_lowers;
@@ -472,6 +470,93 @@ async fn rewrite_lowers_with_runtime_roots(
     }
 
     Ok(lowers)
+}
+
+fn max_runtime_owned_layers(stable_prefix_len: usize) -> usize {
+    DEFAULT_MAX_OVERLAYBD_SNAPSHOT_LAYERS
+        .saturating_sub(stable_prefix_len / 4)
+        .max(1)
+}
+
+/// The writable upper's allocated bytes and how many more runtime-owned
+/// lowers fit before the next pause or capture compacts them.
+pub(super) fn rootfs_upper_usage(
+    live_runtime_image_config_path: &Path,
+) -> Result<crate::sandbox::RootfsUpperUsage> {
+    rootfs_upper_usage_with_roots(
+        live_runtime_image_config_path,
+        canonicalized_runtime_owned_roots(),
+    )
+}
+
+fn rootfs_upper_usage_with_roots(
+    live_runtime_image_config_path: &Path,
+    runtime_owned_roots: &[PathBuf],
+) -> Result<crate::sandbox::RootfsUpperUsage> {
+    let image_config = overlaybd::config::load_image_config(live_runtime_image_config_path)
+        .with_context(|| {
+            format!(
+                "load live overlaybd runtime config {}",
+                live_runtime_image_config_path.display()
+            )
+        })?;
+    ensure!(
+        !image_config.upper.data.is_empty(),
+        "live overlaybd runtime config {} has no writable upper",
+        live_runtime_image_config_path.display()
+    );
+    let mut allocated_bytes = 0;
+    for path in [&image_config.upper.data, &image_config.upper.index] {
+        if path.is_empty() {
+            continue;
+        }
+        let metadata =
+            fs::metadata(path).with_context(|| format!("stat overlaybd upper {path}"))?;
+        allocated_bytes += metadata.blocks() * 512;
+    }
+    let (stable, runtime_owned) = split_runtime_suffix(image_config.lowers, runtime_owned_roots);
+    Ok(crate::sandbox::RootfsUpperUsage {
+        allocated_bytes,
+        runtime_lower_headroom: max_runtime_owned_layers(stable.len())
+            .saturating_sub(runtime_owned.len()),
+    })
+}
+
+/// Seal the live writable upper into `output_dir/snapshot.commit` and append
+/// it to the live runtime config as the newest lower, leaving the guest
+/// running on a fresh upper. Returns `None`, without touching anything, when
+/// the upper and `output_dir` are on different filesystems: copying the
+/// sealed layer would hold the sandbox lock for too long.
+///
+/// Errors carry [`SandboxCaptureError`] terminal/recoverable classification.
+pub(super) async fn checkpoint_overlaybd_rootfs(
+    ublk_device: &UblkDevice,
+    live_runtime_image_config_path: &Path,
+    output_dir: &Path,
+) -> Result<Option<(PathBuf, Option<overlaybd::LayerDescriptor>)>> {
+    tokio::fs::create_dir_all(output_dir)
+        .await
+        .with_context(|| format!("create rootfs checkpoint dir {}", output_dir.display()))?;
+    let live_upper_data_path = restack_target_upper_data_path(live_runtime_image_config_path)
+        .context("resolve checkpoint source upper path")?;
+    if !on_same_filesystem(&live_upper_data_path, output_dir)
+        .context("validate checkpoint filesystem precondition")?
+    {
+        return Ok(None);
+    }
+    match capture_live_overlaybd_snapshot(
+        ublk_device,
+        false,
+        live_runtime_image_config_path,
+        output_dir,
+        "snapshot.commit",
+        "rootfs",
+    )
+    .await?
+    {
+        LiveOverlaybdSnapshotState::Restacked(path, descriptor) => Ok(Some((path, descriptor))),
+        LiveOverlaybdSnapshotState::ReadOnly => Ok(None),
+    }
 }
 
 async fn capture_live_overlaybd_snapshot(
@@ -566,7 +651,10 @@ async fn capture_live_overlaybd_snapshot(
     .context("rewrite live runtime config after restack snapshot")
     .map_err(into_terminal_snapshot_failure)?;
 
-    Ok(LiveOverlaybdSnapshotState::Restacked(snapshot_layer_path))
+    Ok(LiveOverlaybdSnapshotState::Restacked(
+        snapshot_layer_path,
+        descriptor,
+    ))
 }
 
 pub(super) async fn build_mem_snapshot_image_config(
@@ -898,6 +986,63 @@ mod tests {
                 .contains("overlapping dirty memory destination ranges detected"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn rootfs_upper_usage_reports_allocation_and_lower_headroom() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = tempdir.path().join("runtime");
+        fs::create_dir_all(&runtime_root).expect("runtime root");
+        let upper_data = tempdir.path().join("upper.data");
+        let upper_index = tempdir.path().join("upper.index");
+        fs::write(&upper_data, vec![1u8; 64 * 1024]).expect("upper data");
+        fs::write(&upper_index, vec![2u8; 4096]).expect("upper index");
+        // A sparse tail allocates nothing.
+        fs::File::options()
+            .append(true)
+            .open(&upper_data)
+            .and_then(|file| file.set_len(1 << 30))
+            .expect("extend upper data");
+        let stable: Vec<_> = (0..8)
+            .map(|index| local_layer_config(&tempdir.path().join(format!("stable-{index}"))))
+            .collect();
+        let runtime: Vec<_> = (0..3)
+            .map(|index| local_layer_config(&runtime_root.join(format!("{index}/snapshot.commit"))))
+            .collect();
+        let image_config = ImageConfig {
+            lowers: stable.into_iter().chain(runtime).collect(),
+            upper: overlaybd::config::UpperConfig {
+                data: upper_data.display().to_string(),
+                index: upper_index.display().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config_path = tempdir.path().join("image.json");
+        fs::write(&config_path, serde_json::to_vec(&image_config).unwrap()).expect("config");
+
+        let usage = rootfs_upper_usage_with_roots(&config_path, &[runtime_root]).expect("usage");
+
+        let expected = (fs::metadata(&upper_data).unwrap().blocks()
+            + fs::metadata(&upper_index).unwrap().blocks())
+            * 512;
+        assert_eq!(usage.allocated_bytes, expected);
+        assert!(usage.allocated_bytes < 1 << 20);
+        // 32 - 8/4 = 30 runtime-owned lowers fit; 3 are used.
+        assert_eq!(usage.runtime_lower_headroom, 27);
+    }
+
+    #[test]
+    fn rootfs_upper_usage_requires_writable_upper() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config_path = tempdir.path().join("image.json");
+        fs::write(
+            &config_path,
+            serde_json::to_vec(&ImageConfig::default()).unwrap(),
+        )
+        .expect("config");
+
+        assert!(rootfs_upper_usage_with_roots(&config_path, &[]).is_err());
     }
 
     #[test]

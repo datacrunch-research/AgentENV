@@ -379,6 +379,24 @@ concurrency = 4
 # cannot resize it.
 max_inflight_blocks = 16
 
+[checkpoint]
+# EXPERIMENTAL: periodically seal each running sandbox's writable rootfs upper
+# into a new local lower, without pausing the VM, and upload it to the
+# snapshot repository under [snapshot.publish_compression]. The sealed layer
+# stays on local disk; later captures reuse the uploaded copy by digest.
+# Repositories have no layer GC yet, so every checkpoint adds a stored layer.
+enabled = false
+scan_interval_secs = 15
+# Checkpoint once the upper allocates this many MiB.
+size_threshold_mb = 4096
+# Or once it has been growing for max_age_secs and allocates min_size_mb.
+max_age_secs = 1800
+min_size_mb = 256
+# Leave sandboxes that expire within this many seconds alone.
+skip_if_ttl_remaining_secs = 300
+# Concurrent uploads per node; each buffers about 1 GiB.
+max_concurrent_uploads = 2
+
 [template_build]
 # Per-node cap, including preparation, publication, and cleanup. Excess starts return 429.
 max_concurrent_builds = 4

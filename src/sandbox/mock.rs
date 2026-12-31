@@ -17,8 +17,9 @@ use async_trait::async_trait;
 use tokio::time::sleep;
 
 use super::backend::{
-    CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend, SandboxBackendFactory,
-    SandboxCaptureResult, SandboxForkResult, SandboxForkSpec, SandboxRuntimeInfo,
+    CapturedSandboxSnapshot, PausedSandboxState, RootfsCheckpoint, RootfsUpperUsage,
+    SandboxBackend, SandboxBackendFactory, SandboxCaptureResult, SandboxForkResult,
+    SandboxForkSpec, SandboxRuntimeInfo,
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
@@ -58,6 +59,7 @@ pub enum MockOperation {
     ForkChild,
     Stop,
     UpdateNetwork,
+    CheckpointRootfs,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +80,9 @@ pub struct MockBehavior {
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
     update_network_calls: AtomicUsize,
+    rootfs_upper_usage: Mutex<Option<RootfsUpperUsage>>,
+    checkpoint_dir: Mutex<Option<std::path::PathBuf>>,
+    checkpoint_calls: AtomicUsize,
 }
 
 impl MockBehavior {
@@ -131,6 +136,21 @@ impl MockBehavior {
 
     pub fn stop_calls(&self) -> usize {
         self.stop_calls.load(Ordering::Relaxed)
+    }
+
+    /// Makes rootfs checkpoints supported, reporting `usage` and writing
+    /// checkpoint layers into `dir`.
+    pub fn enable_rootfs_checkpoints(&self, usage: RootfsUpperUsage, dir: std::path::PathBuf) {
+        *self.rootfs_upper_usage.lock().unwrap() = Some(usage);
+        *self.checkpoint_dir.lock().unwrap() = Some(dir);
+    }
+
+    pub fn set_rootfs_upper_usage(&self, usage: RootfsUpperUsage) {
+        *self.rootfs_upper_usage.lock().unwrap() = Some(usage);
+    }
+
+    pub fn checkpoint_calls(&self) -> usize {
+        self.checkpoint_calls.load(Ordering::Relaxed)
     }
 
     pub fn update_network_calls(&self) -> usize {
@@ -417,6 +437,30 @@ impl SandboxBackend for MockSandboxBackend {
     }
 
     fn update_custom_extension_params(&mut self, _params: Option<CustomExtensionParams>) {}
+
+    fn rootfs_upper_usage(&self) -> Option<Result<RootfsUpperUsage>> {
+        (*self.behavior.rootfs_upper_usage.lock().unwrap()).map(Ok)
+    }
+
+    async fn checkpoint_rootfs(&mut self) -> SandboxCaptureResult<Option<RootfsCheckpoint>> {
+        let Some(dir) = self.behavior.checkpoint_dir.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        let call = self
+            .behavior
+            .checkpoint_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.behavior
+            .apply_capture_result(MockOperation::CheckpointRootfs)
+            .await?;
+        let name = format!("checkpoint-{call}-{}", uuid::Uuid::now_v7());
+        let bytes = name.clone().into_bytes();
+        let path = dir.join(format!("{name}.commit"));
+        std::fs::write(&path, &bytes)
+            .map_err(|error| SandboxCaptureError::recoverable(error.into()))?;
+        let descriptor = (crate::digest::sha256_digest(&bytes), bytes.len() as u64);
+        Ok(Some(RootfsCheckpoint::new(path, Some(descriptor))))
+    }
 }
 
 // ── MockBackendFactory ────────────────────────────────────────────────────────

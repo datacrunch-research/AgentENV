@@ -18,8 +18,9 @@ use super::config::{
 };
 use super::mmds::MmdsMetadata;
 use super::overlaybd_snapshot::{
-    build_mem_snapshot_image_config, convert_dirty_memory_to_overlaybd,
-    restack_snapshot_overlaybd_device, restack_snapshot_overlaybd_rootfs,
+    build_mem_snapshot_image_config, checkpoint_overlaybd_rootfs,
+    convert_dirty_memory_to_overlaybd, restack_snapshot_overlaybd_device,
+    restack_snapshot_overlaybd_rootfs, rootfs_upper_usage,
 };
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::resources::SandboxResources;
@@ -33,8 +34,9 @@ use crate::cfg::ConfigManager;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::sandbox::access::EnvdAccessToken;
 use crate::sandbox::backend::{
-    CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend, SandboxCaptureError,
-    SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxRuntimeInfo,
+    CapturedSandboxSnapshot, PausedSandboxState, RootfsCheckpoint, RootfsUpperUsage,
+    SandboxBackend, SandboxCaptureError, SandboxCaptureResult, SandboxExecutor, SandboxForkResult,
+    SandboxForkSpec, SandboxRuntimeInfo,
 };
 use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
@@ -162,6 +164,28 @@ pub(super) fn managed_snapshot_base() -> PathBuf {
         .join("managed-snapshots")
 }
 
+/// Private links to sealed rootfs checkpoint layers awaiting upload, so an
+/// upload outlives the sandbox's managed snapshot root. Cleared once per
+/// process before the first checkpoint, when no upload can be in flight.
+fn checkpoint_upload_dir() -> Result<PathBuf> {
+    static CLEARED: std::sync::OnceLock<std::result::Result<PathBuf, String>> =
+        std::sync::OnceLock::new();
+    CLEARED
+        .get_or_init(|| {
+            let dir = managed_snapshot_base().with_file_name("checkpoint-uploads");
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("clear {}: {error}", dir.display())),
+            }
+            fs::create_dir_all(&dir)
+                .map(|()| dir.clone())
+                .map_err(|error| format!("create {}: {error}", dir.display()))
+        })
+        .clone()
+        .map_err(|error| anyhow::anyhow!("prepare checkpoint upload dir: {error}"))
+}
+
 const VOLUME_DRIVE_PLACEHOLDER_SIZE: u64 = 4096;
 
 fn volume_drive_slot_id(index: usize) -> String {
@@ -195,6 +219,10 @@ pub struct FirecrackerSandbox {
     initial_guest_drive_mounts: Vec<(usize, ExtraDrive)>,
     current_rootfs_virtual_size: Option<u64>,
     live_snapshot_root: Option<Arc<PersistentSnapshotRootGuard>>,
+    /// Set when a rootfs checkpoint failed terminally: the live runtime
+    /// config may no longer describe the device, so every later capture must
+    /// fail terminally instead of staging a config that may miss data.
+    rootfs_checkpoint_poisoned: Option<String>,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -602,6 +630,78 @@ impl SandboxBackend for FirecrackerSandbox {
     fn update_custom_extension_params(&mut self, params: Option<CustomExtensionParams>) {
         self.current_custom_extension_params = params;
     }
+
+    fn rootfs_upper_usage(&self) -> Option<Result<RootfsUpperUsage>> {
+        if !self.rootfs_checkpointable() {
+            return None;
+        }
+        let rootfs_runtime = self.resources.rootfs_runtime.as_ref()?;
+        Some(rootfs_upper_usage(&rootfs_runtime.image_config_path))
+    }
+
+    async fn checkpoint_rootfs(&mut self) -> SandboxCaptureResult<Option<RootfsCheckpoint>> {
+        if !self.rootfs_checkpointable() || self.resources.rootfs_runtime.is_none() {
+            return Ok(None);
+        }
+        let upload_dir = checkpoint_upload_dir().map_err(SandboxCaptureError::recoverable)?;
+        let snapshot_root = self
+            .live_snapshot_root()
+            .await
+            .map_err(SandboxCaptureError::recoverable)?;
+        let checkpoint_id = Uuid::now_v7().simple().to_string();
+        // Under the managed snapshot root, so pause, capture, and fork adopt
+        // the layer like any other runtime-owned lower.
+        let output_dir = snapshot_root
+            .path()
+            .join("checkpoints")
+            .join(&checkpoint_id);
+        let rootfs_runtime = self
+            .resources
+            .rootfs_runtime
+            .as_ref()
+            .expect("checked rootfs runtime");
+        let sealed = checkpoint_overlaybd_rootfs(
+            &rootfs_runtime.device,
+            &rootfs_runtime.image_config_path,
+            &output_dir,
+        )
+        .await;
+        let (layer_path, descriptor) = match sealed {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => {
+                let _ = tokio::fs::remove_dir_all(&output_dir).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                let error = SandboxCaptureError::from(error);
+                if error.is_terminal() {
+                    self.rootfs_checkpoint_poisoned = Some(error.to_string());
+                } else {
+                    let _ = tokio::fs::remove_dir_all(&output_dir).await;
+                }
+                return Err(error);
+            }
+        };
+
+        // The sealed layer is now a live lower; failing to link it only
+        // skips this upload, and a later capture stores the layer instead.
+        let upload_path = upload_dir.join(format!("{}-{checkpoint_id}.commit", self.id));
+        if fs::hard_link(&layer_path, &upload_path).is_err() {
+            tokio::fs::copy(&layer_path, &upload_path)
+                .await
+                .with_context(|| {
+                    format!(
+                        "link rootfs checkpoint layer {} for upload",
+                        layer_path.display()
+                    )
+                })
+                .map_err(SandboxCaptureError::recoverable)?;
+        }
+        let descriptor = descriptor
+            .filter(|descriptor| !descriptor.digest.is_empty() && descriptor.size > 0)
+            .map(|descriptor| (descriptor.digest, descriptor.size));
+        Ok(Some(RootfsCheckpoint::new(upload_path, descriptor)))
+    }
 }
 
 // ── SandboxExecutor impl ──────────────────────────────────────────────────────
@@ -1002,6 +1102,12 @@ impl FirecrackerSandbox {
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
+        if let Some(reason) = &self.rootfs_checkpoint_poisoned {
+            return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
+                "an earlier rootfs checkpoint left the runtime inconsistent: {reason}"
+            ))
+            .into());
+        }
         if self.has_writable_persistent_volumes() {
             let envd = self
                 .envd_instance
@@ -1307,6 +1413,20 @@ impl FirecrackerSandbox {
         self.launch.common().ublk_config.is_some()
     }
 
+    /// Whether the rootfs is a writable overlaybd device that a checkpoint
+    /// can seal.
+    fn rootfs_checkpointable(&self) -> bool {
+        self.rootfs_checkpoint_poisoned.is_none()
+            && self
+                .launch
+                .common()
+                .ublk_config
+                .as_ref()
+                .is_some_and(|config| match &config.backend {
+                    UblkBackend::Overlaybd(source) => !source.read_only,
+                })
+    }
+
     fn mmds_metadata(&self, common: &FirecrackerCommonConfig) -> MmdsMetadata {
         common
             .mmds_metadata
@@ -1508,6 +1628,7 @@ impl FirecrackerSandbox {
             frozen_volume_mounts: Vec::new(),
             initial_guest_drive_mounts: Vec::new(),
             live_snapshot_root: None,
+            rootfs_checkpoint_poisoned: None,
         })
     }
 

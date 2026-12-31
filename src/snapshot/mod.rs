@@ -1,6 +1,7 @@
 pub(crate) mod artifact_cache;
 pub mod backends;
 mod catalog;
+pub(crate) mod checkpoints;
 pub mod image_export;
 mod manager;
 #[doc(hidden)]
