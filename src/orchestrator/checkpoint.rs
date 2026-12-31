@@ -30,11 +30,10 @@ use crate::cfg::{CheckpointConfig, ConfigManager};
 use crate::local_store::{LocalKvStore, LocalStoreDurability};
 use crate::repository::{Repository, RepositoryError};
 use crate::sandbox::{RootfsCheckpoint, RootfsUpperUsage, SandboxBackendFactory};
+use crate::snapshot::checkpoint_upload::{upload_checkpoint_layer, StoredCheckpointLayer};
 use crate::snapshot::checkpoints::{
     delete_sandbox_checkpoints, record_checkpoint_layer, CheckpointLayer,
 };
-use crate::snapshot::store::store_checkpoint_layer;
-use crate::snapshot::ManagedLayer;
 use crate::types::SandboxId;
 
 use super::super::persistence::SandboxPersister;
@@ -105,11 +104,12 @@ impl CheckpointEntry {
 }
 
 struct PendingUpload {
-    checkpoint_id: String,
+    /// Names the stored layer, so a retry replaces an earlier attempt.
+    checkpoint_id: uuid::Uuid,
     checkpoint: RootfsCheckpoint,
     created_at_unix: u64,
     /// Set once the layer is stored, so a retry only rewrites the record.
-    stored: Option<ManagedLayer>,
+    stored: Option<StoredCheckpointLayer>,
 }
 
 struct UploadResult {
@@ -460,7 +460,7 @@ where
                         "sealed rootfs checkpoint"
                     );
                     let pending = PendingUpload {
-                        checkpoint_id: uuid::Uuid::now_v7().to_string(),
+                        checkpoint_id: uuid::Uuid::now_v7(),
                         checkpoint,
                         created_at_unix: SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -541,13 +541,17 @@ fn spawn_upload(
         let _permit = permit;
         let started = Instant::now();
         let outcome =
-            upload_checkpoint(&*repository, &ledger, &node_id, sandbox_id, &mut pending).await;
+            upload_checkpoint(&repository, &ledger, &node_id, sandbox_id, &mut pending).await;
         metrics::histogram!("agentenv_rootfs_checkpoint_upload_duration_seconds")
             .record(started.elapsed().as_secs_f64());
-        if outcome.is_ok() {
+        if let (Ok(()), Some(stored)) = (&outcome, &pending.stored) {
             info!(
                 %sandbox_id,
                 checkpoint_id = %pending.checkpoint_id,
+                key = %stored.key,
+                source_bytes = stored.source_size,
+                stored_bytes = stored.size,
+                produce_ms = stored.produce_ms,
                 upload_ms = started.elapsed().as_millis() as u64,
                 "uploaded rootfs checkpoint"
             );
@@ -557,19 +561,28 @@ fn spawn_upload(
 }
 
 async fn upload_checkpoint(
-    repository: &dyn Repository,
+    repository: &Arc<dyn Repository>,
     ledger: &LocalKvStore,
     node_id: &str,
     sandbox_id: SandboxId,
     pending: &mut PendingUpload,
 ) -> std::result::Result<(), UploadFailure> {
+    // Before any layer or record exists, so no crash can leave either unlisted.
+    ledger
+        .put(ledger_key(sandbox_id), Vec::new())
+        .await
+        .map_err(|error| UploadFailure {
+            stage: "upload_failed",
+            error: RepositoryError::backend("list sandbox in checkpoint record ledger", error),
+        })?;
     let layer = match pending.stored.clone() {
         Some(layer) => layer,
         None => {
-            let layer = store_checkpoint_layer(
-                repository,
+            let layer = upload_checkpoint_layer(
+                Arc::clone(repository),
+                sandbox_id,
+                pending.checkpoint_id,
                 pending.checkpoint.upload_path(),
-                pending.checkpoint.descriptor(),
             )
             .await
             .map_err(|error| UploadFailure {
@@ -582,21 +595,14 @@ async fn upload_checkpoint(
             layer
         }
     };
-    // Before the record exists, so no crash can leave a record unlisted.
-    ledger
-        .put(ledger_key(sandbox_id), Vec::new())
-        .await
-        .map_err(|error| UploadFailure {
-            stage: "record_failed",
-            error: RepositoryError::backend("list sandbox in checkpoint record ledger", error),
-        })?;
     let descriptor = pending.checkpoint.descriptor();
     record_checkpoint_layer(
-        repository,
+        repository.as_ref(),
         sandbox_id,
         node_id,
         CheckpointLayer {
-            checkpoint_id: pending.checkpoint_id.clone(),
+            checkpoint_id: pending.checkpoint_id.to_string(),
+            key: Some(layer.key),
             digest: layer.digest,
             size: layer.size,
             raw_digest: descriptor.map(|(digest, _)| digest.to_owned()),

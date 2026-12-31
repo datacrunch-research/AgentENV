@@ -673,14 +673,16 @@ and are then re-fetched on demand.
 
 Experimental periodic rootfs checkpoints, disabled by default. A per-node loop
 seals a running sandbox's writable OverlayBD rootfs upper into a new local
-lower without pausing the VM, uploads the sealed layer to the snapshot
-repository under `[snapshot.publish_compression]`, and records it in
-`checkpoints/sandboxes/{sandbox_id}.json`. The sealed layer stays on local
-disk; a later capture finds the uploaded copy by digest. Guest disk I/O stalls
-for the duration of each seal (`agentenv_rootfs_checkpoint_seal_duration_seconds`).
-A seal whose outcome is unknown deletes the sandbox, as a failed capture does.
-Repositories have no layer garbage collection yet, so every checkpoint adds a
-stored layer.
+lower without pausing the VM, and uploads the sealed layer to the snapshot
+repository in one pass: the layer is compressed under
+`[snapshot.publish_compression]` and hashed and uploaded while it is
+compressed, with no local staging file. Each layer is stored at
+`checkpoints/data/{sandbox_id}/{checkpoint_id}` and recorded, with its digest,
+in `checkpoints/sandboxes/{sandbox_id}.json`; both are deleted after the
+sandbox is. The sealed layer stays on local disk, and a later capture uploads
+it again as a managed layer. Guest disk I/O stalls for the duration of each
+seal (`agentenv_rootfs_checkpoint_seal_duration_seconds`). A seal whose outcome
+is unknown deletes the sandbox, as a failed capture does.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

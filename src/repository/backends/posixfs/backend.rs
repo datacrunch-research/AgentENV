@@ -2,17 +2,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
 use tokio::task;
 
 use super::artifacts::PosixFsArtifactStore;
 use super::catalog::PosixFsCatalogStore;
 use crate::repository::interfaces::Repository;
 use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
+    BlobBody, BlobKey, BlobLocation, BlobStream, DocumentCollection, DocumentKey, DocumentUpdate,
     RepositoryError, RepositoryResult,
 };
-use crate::types::SnapshotId;
+use crate::types::{SandboxId, SnapshotId};
 
 #[derive(Clone)]
 pub(crate) struct PosixFsRepository {
@@ -68,6 +70,31 @@ impl Repository for PosixFsRepository {
                 .await
             }
         }
+    }
+
+    async fn put_blob_stream(&self, key: &BlobKey, mut body: BlobStream) -> RepositoryResult<()> {
+        let staged = self.artifact_store.staging_file()?;
+        let path = staged.path().to_path_buf();
+        let write_error =
+            |error| RepositoryError::backend(format!("write '{}'", path.display()), error);
+        let mut file = tokio::fs::File::from_std(staged.reopen().map_err(write_error)?);
+        while let Some(chunk) = body.try_next().await.map_err(write_error)? {
+            file.write_all(&chunk).await.map_err(write_error)?;
+        }
+        file.flush().await.map_err(write_error)?;
+        drop(file);
+        let key = key.clone();
+        self.run_artifacts("store streamed blob", move |store| {
+            store.persist_staged(staged, &key)
+        })
+        .await
+    }
+
+    async fn delete_checkpoint_data(&self, sandbox_id: SandboxId) -> RepositoryResult<()> {
+        self.run_artifacts("delete checkpoint data", move |store| {
+            store.delete_checkpoint_data(sandbox_id)
+        })
+        .await
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {

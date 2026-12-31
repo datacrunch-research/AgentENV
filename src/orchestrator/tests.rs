@@ -6142,16 +6142,17 @@ mod rootfs_checkpoints {
         assert_eq!(record["node_id"], "node-a");
         let layers = record["layers"].as_array().unwrap();
         assert_eq!(layers.len(), 1);
+        // Uploaded unchanged: the publish policy does not compress.
         let digest = layers[0]["digest"].as_str().unwrap().to_owned();
         assert_eq!(layers[0]["raw_digest"], digest.as_str());
-        assert!(fixture
-            .repository
-            .has_blob(&crate::repository::BlobKey::Layer {
-                digest,
-                role: crate::repository::LayerRole::Rootfs,
-            })
-            .await
-            .unwrap());
+        let checkpoint_id =
+            uuid::Uuid::parse_str(layers[0]["checkpoint_id"].as_str().unwrap()).unwrap();
+        let blob = crate::repository::BlobKey::CheckpointData {
+            sandbox_id,
+            checkpoint_id,
+        };
+        assert_eq!(layers[0]["key"], blob.path());
+        assert!(fixture.repository.has_blob(&blob).await.unwrap());
         assert_eq!(fixture.behavior.checkpoint_calls(), 1);
 
         fixture
@@ -6160,6 +6161,7 @@ mod rootfs_checkpoints {
             .await
             .expect("delete sandbox");
         scan_until(&mut fixture, sandbox_id, |record| record.is_none()).await;
+        assert!(!fixture.repository.has_blob(&blob).await.unwrap());
     }
 
     #[tokio::test]
@@ -6274,6 +6276,7 @@ mod rootfs_checkpoints {
             "pod-a",
             crate::snapshot::checkpoints::CheckpointLayer {
                 checkpoint_id: "c1".to_owned(),
+                key: None,
                 digest: "sha256:00".to_owned(),
                 size: 1,
                 raw_digest: None,

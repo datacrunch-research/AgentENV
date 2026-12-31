@@ -5,7 +5,7 @@ use tempfile::NamedTempFile;
 
 use crate::digest::{self, FileDigest};
 use crate::repository::{BlobBody, BlobKey, RepositoryError, RepositoryResult};
-use crate::types::SnapshotId;
+use crate::types::{SandboxId, SnapshotId};
 
 /// Artifact store backed by files in a POSIX-compatible shared filesystem.
 pub struct PosixFsArtifactStore {
@@ -39,6 +39,55 @@ impl PosixFsArtifactStore {
             (BlobKey::Snapshot(id, file), BlobBody::Bytes(bytes)) => {
                 self.put_snapshot_bytes(id, file.name(), &bytes)
             }
+            (BlobKey::CheckpointData { .. }, BlobBody::File(source)) => {
+                self.copy_local_artifact(self.blob_path(key), source)
+            }
+            (BlobKey::CheckpointData { .. }, BlobBody::Bytes(bytes)) => {
+                let mut staged = self.staging_file()?;
+                std::io::Write::write_all(&mut staged, &bytes).map_err(|error| {
+                    RepositoryError::backend(format!("write '{}'", staged.path().display()), error)
+                })?;
+                self.persist_staged(staged, key)
+            }
+        }
+    }
+
+    /// Atomically moves a fully written staging file to `key`, replacing any
+    /// blob already there.
+    pub(crate) fn persist_staged(
+        &self,
+        staged: NamedTempFile,
+        key: &BlobKey,
+    ) -> RepositoryResult<()> {
+        let destination = self.blob_path(key);
+        let Some(parent) = destination.parent() else {
+            return Err(RepositoryError::Backend {
+                message: format!("resolve parent dir for blob '{}'", destination.display()),
+                source: None,
+            });
+        };
+        fs::create_dir_all(parent).map_err(|error| {
+            RepositoryError::backend(format!("create blob dir '{}'", parent.display()), error)
+        })?;
+        staged.as_file().sync_all().map_err(|error| {
+            RepositoryError::backend(format!("sync '{}'", staged.path().display()), error)
+        })?;
+        staged.persist(&destination).map_err(|error| {
+            RepositoryError::backend(format!("persist '{}'", destination.display()), error.error)
+        })?;
+        sync_dir(parent)
+    }
+
+    /// Removes every checkpoint layer of one sandbox.
+    pub(crate) fn delete_checkpoint_data(&self, sandbox_id: SandboxId) -> RepositoryResult<()> {
+        let dir = self.root.join(BlobKey::checkpoint_data_dir(sandbox_id));
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => dir.parent().map_or(Ok(()), sync_dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(RepositoryError::backend(
+                format!("remove '{}'", dir.display()),
+                error,
+            )),
         }
     }
 

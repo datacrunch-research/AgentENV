@@ -2022,9 +2022,9 @@ impl ZFileBuilder {
             .context("raw_data_size overflow")?;
         buffer.truncate(len);
 
-        // The compact writer only hands over buffers of at most
-        // ZFILE_COMPACT_WRITER_BUFFER_SIZE and `len` covers a whole number
-        // of blocks, so a single batch always spans the whole buffer.
+        // The compact writer only hands over buffers of at most its
+        // configured buffer size and `len` covers a whole number of blocks,
+        // so a single batch always spans the whole buffer.
         self.write_full_blocks_owned(buffer).await?;
 
         self.raw_data_size = next_raw_data_size;
@@ -2095,6 +2095,8 @@ fn write_batch_size(block_size: usize) -> Result<usize> {
 
 pub struct ZFileCompactWriter {
     state: tokio::sync::Mutex<ZFileCompactWriterState>,
+    /// Bytes per compaction chunk: one source read and one compression round.
+    buffer_size: usize,
 }
 
 struct ZFileCompactWriterState {
@@ -2106,6 +2108,22 @@ struct ZFileCompactWriterState {
 
 impl ZFileCompactWriter {
     pub async fn new(destination: Arc<dyn VirtualFile>, args: &CompressArgs) -> Result<Self> {
+        Self::with_buffer_size(destination, args, ZFILE_COMPACT_WRITER_BUFFER_SIZE).await
+    }
+
+    /// Like [`Self::new`], with `buffer_size` bytes per compaction chunk. A
+    /// whole chunk is split across the compression workers, so larger chunks
+    /// give each worker more to do per round.
+    pub async fn with_buffer_size(
+        destination: Arc<dyn VirtualFile>,
+        args: &CompressArgs,
+        buffer_size: usize,
+    ) -> Result<Self> {
+        let block_size = usize::try_from(args.opt.block_size).context("invalid block_size")?;
+        ensure!(
+            block_size != 0 && buffer_size >= block_size && buffer_size.is_multiple_of(block_size),
+            "zfile compact writer buffer size {buffer_size} must be a positive multiple of the block size {block_size}"
+        );
         Ok(Self {
             state: tokio::sync::Mutex::new(ZFileCompactWriterState {
                 builder: ZFileBuilder::new(destination, args).await?,
@@ -2113,6 +2131,7 @@ impl ZFileCompactWriter {
                 finalized: false,
                 failed: false,
             }),
+            buffer_size,
         })
     }
 
@@ -2148,11 +2167,11 @@ impl ZFileCompactWriter {
 #[async_trait]
 impl storage_util::CompactWriter for ZFileCompactWriter {
     async fn alloc_buffer(&self) -> Result<Box<dyn storage_util::CompactBuffer>> {
-        Ok(Box::new(vec![0u8; ZFILE_COMPACT_WRITER_BUFFER_SIZE]))
+        Ok(Box::new(vec![0u8; self.buffer_size]))
     }
 
     fn buffer_size(&self) -> usize {
-        ZFILE_COMPACT_WRITER_BUFFER_SIZE
+        self.buffer_size
     }
 
     fn requires_ordered_writes(&self) -> bool {
@@ -2724,6 +2743,53 @@ mod tests {
             max_write_len > ZFILE_PHYSICAL_WRITE_CHUNK_SIZE as u64,
             "fallback should write full batch, got max_write_len={max_write_len}"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_writer_with_larger_buffer_round_trips() {
+        let buffer_size = 4 * 1024 * 1024;
+        let data = sample_data(2 * buffer_size + 3 * 4096);
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let args = CompressArgs {
+            opt: CompressOptions::new(CompressOptions::LZ4, 4096, 1),
+            overwrite_header: false,
+            workers: 4,
+        };
+        let writer = ZFileCompactWriter::with_buffer_size(backing.clone(), &args, buffer_size)
+            .await
+            .expect("create compact writer");
+        assert_eq!(
+            storage_util::CompactWriter::buffer_size(&writer),
+            buffer_size
+        );
+        let mut offset = 0;
+        for chunk in data.chunks(buffer_size) {
+            storage_util::CompactWriter::write(
+                &writer,
+                Box::new(chunk.to_vec()),
+                offset,
+                chunk.len(),
+            )
+            .await
+            .expect("write chunk");
+            offset += chunk.len() as u64;
+        }
+        storage_util::CompactWriter::finalize(&writer)
+            .await
+            .expect("finalize compact writer");
+
+        let ro = zfile_open_ro(backing, true).await.expect("open zfile");
+        seqread_compare(&data, &ro).await;
+    }
+
+    #[tokio::test]
+    async fn compact_writer_rejects_buffer_not_a_block_multiple() {
+        let backing = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let error = ZFileCompactWriter::with_buffer_size(backing, &CompressArgs::default(), 6000)
+            .await
+            .err()
+            .expect("unaligned buffer size must be rejected");
+        assert!(error.to_string().contains("multiple of the block size"));
     }
 
     #[tokio::test]

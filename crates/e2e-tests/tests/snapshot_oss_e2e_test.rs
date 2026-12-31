@@ -950,3 +950,93 @@ async fn build_cache_state_on_oss_retires_replaced_seeds() -> Result<()> {
     assert!(repository.get_build_cache_state().await?.retired.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn checkpoint_data_streams_to_oss_aborts_on_error_and_deletes_by_sandbox() -> Result<()> {
+    use agentenv::repository::BlobKey;
+    use agentenv::types::SandboxId;
+    use bytes::Bytes;
+
+    let fixture = MinioFixture::start().await?;
+    let workspace = TempDir::new()?;
+    let prefix = "snapshots/checkpoint-stream";
+    let oss = test_oss_config(&fixture, prefix);
+    ensure_test_config()?;
+    let (repository, _) = OssBackend::new(&oss, workspace.path().join("oss-cache"))?.into_parts();
+    let sandbox_id = SandboxId::new();
+    let key = |checkpoint_id| BlobKey::CheckpointData {
+        sandbox_id,
+        checkpoint_id,
+    };
+    // More than one 64 MiB part, so the upload is multipart.
+    let chunk = Bytes::from(vec![7_u8; 8 << 20]);
+    let body = |fail_last: bool| {
+        let items = (0..10)
+            .map(|index| {
+                if fail_last && index == 9 {
+                    Err(std::io::Error::other("producer failed"))
+                } else {
+                    Ok(chunk.clone())
+                }
+            })
+            .collect::<Vec<_>>();
+        Box::pin(futures::stream::iter(items))
+    };
+
+    let stored = key(uuid::Uuid::now_v7());
+    repository.put_blob_stream(&stored, body(false)).await?;
+    let object = |key: &BlobKey| match key {
+        BlobKey::CheckpointData {
+            sandbox_id,
+            checkpoint_id,
+        } => prefixed_key(
+            prefix,
+            &format!("checkpoints/data/{sandbox_id}/{checkpoint_id}"),
+        ),
+        _ => unreachable!("only checkpoint data keys are used here"),
+    };
+    let stored_object = object(&stored);
+    let head = fixture
+        .client
+        .head_object()
+        .bucket(&fixture.bucket)
+        .key(&stored_object)
+        .send()
+        .await?;
+    assert_eq!(head.content_length(), Some(80 << 20));
+
+    // A failing body leaves neither an object nor an unfinished upload.
+    let failed = key(uuid::Uuid::now_v7());
+    assert!(repository
+        .put_blob_stream(&failed, body(true))
+        .await
+        .is_err());
+    assert!(!fixture.object_exists(&object(&failed)).await?);
+    let uploads = fixture
+        .client
+        .list_multipart_uploads()
+        .bucket(&fixture.bucket)
+        .prefix(prefix)
+        .send()
+        .await?;
+    assert!(
+        uploads.uploads().is_empty(),
+        "an aborted upload left parts behind: {:?}",
+        uploads.uploads()
+    );
+
+    // Another sandbox's checkpoint data survives this sandbox's delete.
+    let other = BlobKey::CheckpointData {
+        sandbox_id: SandboxId::new(),
+        checkpoint_id: uuid::Uuid::now_v7(),
+    };
+    repository
+        .put_blob_stream(&other, Box::pin(futures::stream::iter([Ok(chunk.clone())])))
+        .await?;
+    repository.delete_checkpoint_data(sandbox_id).await?;
+    assert!(!fixture.object_exists(&stored_object).await?);
+    assert!(fixture.object_exists(&object(&other)).await?);
+
+    Ok(())
+}

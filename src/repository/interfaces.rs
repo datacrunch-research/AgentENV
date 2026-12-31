@@ -6,7 +6,7 @@ use tempfile::NamedTempFile;
 use super::errors::{RepositoryError, RepositoryResult};
 use super::{BlobKey, DocumentCollection, DocumentKey};
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
-use crate::types::SnapshotId;
+use crate::types::{SandboxId, SnapshotId};
 
 /// How snapshots and volumes are published into one repository.
 #[derive(Clone, Debug)]
@@ -45,6 +45,10 @@ pub enum BlobBody<'a> {
     File(&'a Path),
     Bytes(Vec<u8>),
 }
+
+/// The contents [`Repository::put_blob_stream`] stores, in order. An error item
+/// abandons the upload.
+pub type BlobStream = futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>;
 
 /// Where a stored blob is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +109,19 @@ pub trait Repository: Send + Sync {
     /// Stores one blob. A layer that is already stored is kept, since its
     /// digest names its contents; a snapshot file is replaced.
     async fn put_blob(&self, _key: &BlobKey, _body: BlobBody<'_>) -> RepositoryResult<()> {
+        unsupported("blob storage")
+    }
+
+    /// Stores one blob from `body` as it is produced, replacing any blob at
+    /// `key`. The blob appears whole once `body` ends, and not at all if `body`
+    /// yields an error or the store fails.
+    async fn put_blob_stream(&self, _key: &BlobKey, _body: BlobStream) -> RepositoryResult<()> {
+        unsupported("streamed blob storage")
+    }
+
+    /// Removes every checkpoint layer of one sandbox. Missing layers are
+    /// considered success.
+    async fn delete_checkpoint_data(&self, _sandbox_id: SandboxId) -> RepositoryResult<()> {
         unsupported("blob storage")
     }
 

@@ -11,10 +11,10 @@ use super::documents;
 use crate::cfg::{OssBackendConfig, SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
 use crate::repository::interfaces::{LayerRole, PublishPolicy, Repository};
 use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
+    BlobBody, BlobKey, BlobLocation, BlobStream, DocumentCollection, DocumentKey, DocumentUpdate,
     RepositoryError, RepositoryResult, SnapshotFile,
 };
-use crate::types::SnapshotId;
+use crate::types::{SandboxId, SnapshotId};
 
 /// Manages the committed‐state layer of the OSS snapshot repository.
 ///
@@ -75,6 +75,7 @@ fn upload_artifact(key: &BlobKey) -> OssUploadArtifact {
             OssUploadArtifact::FirecrackerManifest
         }
         BlobKey::Snapshot(_, SnapshotFile::StartupManifest) => OssUploadArtifact::StartupPack,
+        BlobKey::CheckpointData { .. } => OssUploadArtifact::CheckpointLayer,
     }
 }
 
@@ -112,6 +113,23 @@ impl Repository for OssRepository {
             BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
         }
         .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+    }
+
+    async fn put_blob_stream(&self, key: &BlobKey, body: BlobStream) -> RepositoryResult<()> {
+        let object_key = key.path();
+        self.client
+            .put_stream(&object_key, body, upload_artifact(key))
+            .await
+            .map(|_| ())
+            .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+    }
+
+    async fn delete_checkpoint_data(&self, sandbox_id: SandboxId) -> RepositoryResult<()> {
+        let prefix = format!("{}/", BlobKey::checkpoint_data_dir(sandbox_id));
+        self.client
+            .delete_prefix(&prefix)
+            .await
+            .map_err(|error| RepositoryError::backend(format!("delete '{prefix}'"), error))
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
