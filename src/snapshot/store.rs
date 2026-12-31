@@ -104,31 +104,6 @@ where
         .await
 }
 
-/// Stores one sealed rootfs checkpoint layer the way a later capture of the
-/// same lower would, so that capture finds it already stored by digest.
-pub(crate) async fn store_checkpoint_layer<R>(
-    repository: &R,
-    layer: &Path,
-    descriptor: Option<(&str, u64)>,
-) -> RepositoryResult<ManagedLayer>
-where
-    R: Repository + ?Sized,
-{
-    let mut store = LayerStore::new(repository);
-    match descriptor {
-        Some(descriptor) => {
-            store
-                .store_layer(layer, Some(descriptor), LayerRole::Rootfs)
-                .await
-        }
-        None => {
-            store
-                .store_descriptorless_layer(layer, LayerRole::Rootfs)
-                .await
-        }
-    }
-}
-
 struct LayerStore<'a, R: ?Sized> {
     repository: &'a R,
     compression: OverlaybdCompactOutput,

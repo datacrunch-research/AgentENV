@@ -51,12 +51,8 @@ pub(crate) async fn create_commit_args(
     let mut args = match mode {
         OverlaybdCompactOutput::Raw => CommitArgs::new(output),
         OverlaybdCompactOutput::ZFile { algorithm, workers } => {
-            let algorithm = match algorithm {
-                OverlaybdCompressionAlgorithm::Lz4 => CompressOptions::LZ4,
-                OverlaybdCompressionAlgorithm::Zstd => CompressOptions::ZSTD,
-            };
             let mut compress_args = CompressArgs::new(CompressOptions::new(
-                algorithm,
+                compress_algorithm(algorithm),
                 CompressOptions::DEFAULT_BLOCK_SIZE,
                 0,
             ));
@@ -86,23 +82,7 @@ pub(crate) async fn compact_layers(
         return Ok(None);
     }
 
-    let mut src_files: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let path = Path::new(&layer.file);
-        let local: Arc<dyn VirtualFile> = Arc::new(
-            LocalFile::open_ro(path)
-                .with_context(|| format!("open layer for compaction: {}", path.display()))?,
-        );
-        let tar_adapted = overlaybd::backend::tar::new_tar_file_adaptor(local)
-            .await
-            .with_context(|| format!("adapt layer as tar file: {}", path.display()))?;
-        let display = path.display().to_string();
-        let switched =
-            overlaybd::backend::switch::new_switch_file(tar_adapted, true, Some(&display))
-                .await
-                .with_context(|| format!("open layer via switch file: {}", path.display()))?;
-        src_files.push(switched);
-    }
+    let src_files = open_compaction_sources(layers).await?;
 
     let lower_tmp = output_path.with_extension(format!("commit.{}.tmp", Uuid::now_v7()));
     let build_result: Result<()> = async {
@@ -135,6 +115,65 @@ pub(crate) async fn compact_layers(
         "compacted overlaybd layers"
     );
     Ok(Some(output_path.to_path_buf()))
+}
+
+/// Compacts `layers` into one sealed zfile written to `output` in a single
+/// ordered pass, so `output` may be a stream rather than a file.
+///
+/// Each compaction chunk is `buffer_size` bytes, read from the layers with up
+/// to `concurrency` chunks in flight and compressed as one round.
+pub(crate) async fn compact_layers_to_zfile(
+    layers: &[LayerConfig],
+    output: Arc<dyn VirtualFile>,
+    algorithm: OverlaybdCompressionAlgorithm,
+    workers: usize,
+    buffer_size: usize,
+    concurrency: usize,
+) -> Result<()> {
+    anyhow::ensure!(!layers.is_empty(), "no layers to compact");
+    let src_files = open_compaction_sources(layers).await?;
+    let mut compress_args = CompressArgs::new(CompressOptions::new(
+        compress_algorithm(algorithm),
+        CompressOptions::DEFAULT_BLOCK_SIZE,
+        0,
+    ));
+    compress_args.workers = workers.max(1);
+    let writer = ZFileCompactWriter::with_buffer_size(output, &compress_args, buffer_size).await?;
+    let mut commit_args = CommitArgs::from_writer(Arc::new(writer));
+    commit_args.concurrency = concurrency;
+    merge_files_ro(&src_files, commit_args)
+        .await
+        .context("merge layers")
+}
+
+/// Opens each layer through the tar adaptor + switch file chain, so raw and
+/// zfile layers can be mixed freely.
+async fn open_compaction_sources(layers: &[LayerConfig]) -> Result<Vec<Arc<dyn VirtualFile>>> {
+    let mut src_files: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let path = Path::new(&layer.file);
+        let local: Arc<dyn VirtualFile> = Arc::new(
+            LocalFile::open_ro(path)
+                .with_context(|| format!("open layer for compaction: {}", path.display()))?,
+        );
+        let tar_adapted = overlaybd::backend::tar::new_tar_file_adaptor(local)
+            .await
+            .with_context(|| format!("adapt layer as tar file: {}", path.display()))?;
+        let display = path.display().to_string();
+        let switched =
+            overlaybd::backend::switch::new_switch_file(tar_adapted, true, Some(&display))
+                .await
+                .with_context(|| format!("open layer via switch file: {}", path.display()))?;
+        src_files.push(switched);
+    }
+    Ok(src_files)
+}
+
+fn compress_algorithm(algorithm: OverlaybdCompressionAlgorithm) -> u8 {
+    match algorithm {
+        OverlaybdCompressionAlgorithm::Lz4 => CompressOptions::LZ4,
+        OverlaybdCompressionAlgorithm::Zstd => CompressOptions::ZSTD,
+    }
 }
 
 #[cfg(test)]

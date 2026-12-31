@@ -159,6 +159,13 @@ pub enum BlobKey {
     Layer { digest: String, role: LayerRole },
     /// One file of one snapshot, removed with the snapshot.
     Snapshot(SnapshotId, SnapshotFile),
+    /// One rootfs checkpoint layer of one sandbox, named before its contents
+    /// are known so it can be uploaded while it is produced. Removed with the
+    /// sandbox's checkpoints.
+    CheckpointData {
+        sandbox_id: SandboxId,
+        checkpoint_id: uuid::Uuid,
+    },
 }
 
 /// The files a snapshot stores besides its layers.
@@ -193,6 +200,10 @@ impl BlobKey {
         match self {
             Self::Layer { digest, .. } => format!("{}/{digest}", Self::LAYERS_DIR),
             Self::Snapshot(id, file) => format!("{}/{}", Self::snapshot_dir(id), file.name()),
+            Self::CheckpointData {
+                sandbox_id,
+                checkpoint_id,
+            } => format!("{}/{checkpoint_id}", Self::checkpoint_data_dir(*sandbox_id)),
         }
     }
 
@@ -207,7 +218,14 @@ impl BlobKey {
             Self::Snapshot(id, file) => {
                 format!("{}/{}", Self::posix_snapshot_dir(id), file.name())
             }
+            Self::CheckpointData { .. } => self.path(),
         }
+    }
+
+    /// The directory or object prefix that holds every checkpoint layer of
+    /// one sandbox, the same in every backend.
+    pub(crate) fn checkpoint_data_dir(sandbox_id: SandboxId) -> String {
+        format!("checkpoints/data/{sandbox_id}")
     }
 
     /// The object prefix that holds every blob of one snapshot.
@@ -349,6 +367,20 @@ mod tests {
             startup.posix_path(),
             format!("snapshots/{id}/memory-startup.pack")
         );
+        let sandbox_id = SandboxId::new();
+        let checkpoint_id = uuid::Uuid::now_v7();
+        let checkpoint = BlobKey::CheckpointData {
+            sandbox_id,
+            checkpoint_id,
+        };
+        assert_eq!(
+            checkpoint.path(),
+            format!("checkpoints/data/{sandbox_id}/{checkpoint_id}")
+        );
+        assert_eq!(checkpoint.posix_path(), checkpoint.path());
+        assert!(checkpoint
+            .path()
+            .starts_with(&BlobKey::checkpoint_data_dir(sandbox_id)));
         assert!(vm_state
             .path()
             .starts_with(&format!("{}/", BlobKey::snapshot_dir(&id))));

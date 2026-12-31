@@ -14,10 +14,11 @@ use opendal::{Error as OpenDalError, ErrorKind as OpenDalErrorKind, Operator};
 use overlaybd::backend::oss::upload_file_streaming;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::prometheus::MetricGuard;
+use crate::repository::BlobStream;
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
@@ -48,6 +49,7 @@ pub(crate) enum OssUploadArtifact {
     RootfsLayer,
     AttachedDriveLayer,
     MemoryLayer,
+    CheckpointLayer,
     VmState,
     FirecrackerManifest,
     StartupPack,
@@ -62,6 +64,7 @@ impl OssUploadArtifact {
             Self::RootfsLayer => "rootfs_layer",
             Self::AttachedDriveLayer => "attached_drive_layer",
             Self::MemoryLayer => "memory_layer",
+            Self::CheckpointLayer => "checkpoint_layer",
             Self::VmState => "vm_state",
             Self::FirecrackerManifest => "manifest",
             Self::StartupPack => "startup_pack",
@@ -547,6 +550,70 @@ impl OssClient {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Upload `body` as one object while it is produced, in multipart parts of
+    /// [`CHUNK_SIZE`]. The object appears only if `body` ends without error;
+    /// any failure aborts the multipart upload so its parts do not linger.
+    /// Returns the object's size.
+    pub(crate) async fn put_stream(
+        &self,
+        key: &str,
+        mut body: BlobStream,
+        artifact: OssUploadArtifact,
+    ) -> Result<u64> {
+        let mut metric = MetricGuard::operation_artifact(
+            OSS_OPERATION_DURATION,
+            "put_stream",
+            artifact.as_str(),
+        );
+        let start = Instant::now();
+        let result: Result<u64> = async {
+            let mut writer = self
+                .run_with_key(key, |operator, key| async move {
+                    operator
+                        .writer_with(&key)
+                        .chunk(CHUNK_SIZE)
+                        .concurrent(UPLOAD_CONCURRENCY)
+                        .await
+                })
+                .await
+                .with_context(|| format!("oss open writer '{key}'"))?;
+            let mut size = 0_u64;
+            let streamed: Result<()> = async {
+                while let Some(chunk) = body.try_next().await.context("produce upload data")? {
+                    size += chunk.len() as u64;
+                    writer.write(chunk).await.context("write upload data")?;
+                }
+                writer.close().await.context("complete upload")?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = streamed {
+                if let Err(abort_error) = writer.abort().await {
+                    warn!(key, error = %abort_error, "failed to abort oss upload");
+                }
+                return Err(error.context(format!("oss put stream '{key}'")));
+            }
+            Ok(size)
+        }
+        .await;
+        metric.finish(&result);
+        let size = result?;
+        metrics::counter!(
+            "agentenv_snapshot_oss_upload_bytes_total",
+            "operation" => "put_stream",
+            "artifact" => artifact.as_str(),
+        )
+        .increment(size);
+        info!(
+            key = %self.full_key(key),
+            artifact = artifact.as_str(),
+            size_bytes = size,
+            elapsed_ms = start.elapsed().as_millis(),
+            "oss stream uploaded"
+        );
+        Ok(size)
     }
 
     /// Delete a single object. Idempotent – missing objects are not errors.
