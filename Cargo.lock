@@ -217,11 +217,14 @@ dependencies = [
  "agentenv",
  "agentenv-test-support",
  "anyhow",
+ "bytes",
+ "futures",
  "overlaybd",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
